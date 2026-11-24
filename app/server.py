@@ -1,20 +1,26 @@
-"""Flask 入口：检查点重分片网页。
+"""Flask 入口：检查点重分片 + 领用签收网页。
 
 路由：
-  GET  /                 状态页（旧卷 / 新卷 / 发布结果 / 历史）
-  POST /mount            模拟卸载、挂回同一卷、挂载不同卷
-  POST /reshard          选检查点 + 新 rank 数 + 新卷容量 -> 重分片并发布
-  GET  /download/<rank>  按新 rank 下载已发布的 npz 分片
+  GET  /                                   状态页（发布 / 领用单 / 保留旧片 / 重分片任务）
+  POST /mount                              模拟卸载、挂回同一卷、挂载不同卷
+  POST /reshard                            启动后台重分片（逐片暂存，容量不够则等空间）
+  POST /simulate/resume                    放行模拟的写盘/回读卡住
+  POST /requisitions/open                  为当前不依赖旧卷的发布开领用单
+  POST /requisitions/sign                  凭单号签收某个 rank（重报只计一次）
+  POST /requisitions/void                  作废未结单（释放对应保留旧片）
+  POST /retained/release                   释放保留旧片（无单孤儿旧片或连带作废）
+  GET  /claim/<order_id>/<rank>            凭单号 + rank 下载原 NPZ（不复制）
 """
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
-from flask import Flask, abort, flash, redirect, render_template, request, send_file
+from flask import (Flask, abort, flash, redirect, render_template, request,
+                   send_file)
 
 from sample_data import ensure_samples
-from storage import ReshardService
+from storage import RequisitionError, ReshardService
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
 OTHER_VOLUME_ID = "oldvol-different-000"
@@ -29,16 +35,17 @@ def create_app() -> Flask:
 
     @app.get("/")
     def index():
-        pub = service.new.published
-        readable = service.published_readable()
         return render_template(
             "index.html",
             old=service.old.status(),
             checkpoints=service.old.list_checkpoints(),
             new=service.new,
-            published=pub,
-            readable=readable,
+            published=service.new.published,
+            readable=service.published_readable(),
             usage=service.new.usage_bytes(),
+            op=service.new.op,
+            orders=service.orders_view(),
+            retained=service.retained_view(),
             history=list(reversed(service.new.history)),
         )
 
@@ -47,7 +54,8 @@ def create_app() -> Flask:
         action = request.form.get("action")
         if action == "unmount":
             service.old.unmount()
-            flash("旧卷已卸载。依赖旧卷的发布结果现在不可读。", "warn")
+            flash("旧卷已卸载。依赖旧卷的发布结果现在不可读；"
+                  "领用单与保留旧片来自不依赖旧卷的发布，不受影响。", "warn")
         elif action == "mount_same":
             service.old.mount()
             flash(f"已挂回同一卷 {service.old.stored_id()}，依赖结果恢复可读。", "ok")
@@ -68,42 +76,98 @@ def create_app() -> Flask:
         except ValueError:
             flash("新 rank 数和新卷容量必须是整数。", "err")
             return redirect("/")
-        if n_new < 1 or capacity < 0:
-            flash("新 rank 数必须 >= 1，容量必须 >= 0。", "err")
-            return redirect("/")
-        result = service.run(
-            ckpt_id=ckpt_id,
-            n_new=n_new,
-            capacity=capacity,
-            can_mount_old=request.form.get("can_mount_old") == "on",
-            simulate_write_fail=request.form.get("simulate_write_fail") == "on",
-        )
-        if result["status"] == "published":
-            flash(
-                f"发布成功 {result['publish_id']}：{n_new} 个新分片，"
-                f"训练步 {result['step']}，本次峰值 {result['op_peak']} B"
-                f"（上一套 {result['prev_published_bytes']} B + "
-                f"本次暂存 {result['staged_bytes']} B）。",
-                "ok",
+        try:
+            op = service.start_reshard(
+                ckpt_id=ckpt_id,
+                n_new=n_new,
+                capacity=capacity,
+                simulate_write_fail=request.form.get("simulate_write_fail") == "on",
+                simulate_write_stall=request.form.get("simulate_write_stall") == "on",
+                simulate_verify_stall=request.form.get("simulate_verify_stall") == "on",
             )
-        else:
-            flash(f"重分片失败：{result['reason']}。已保留上次发布结果。", "err")
+        except RequisitionError as exc:
+            flash(f"无法启动重分片：{exc}", "err")
+            return redirect("/")
+        flash(f"重分片 {op['id']} 已在后台启动（{n_new} 个新 rank，容量 {capacity} B）。"
+              "容量不够时任务会进入等空间，可在页面观察进度。", "ok")
         return redirect("/")
 
-    @app.get("/download/<int:rank>")
-    def download(rank: int):
-        pub = service.new.published
-        if pub is None:
-            abort(404, description="尚未发布任何结果")
-        if service.published_readable() is False:
-            abort(409, description="结果依赖旧卷，旧卷未挂载（或挂载了不同的卷），当前不可读")
-        if not 0 <= rank < int(pub["ranks"]):
-            abort(404, description=f"rank {rank} 超出范围")
-        path = service.new.published_root / pub["id"] / f"rank_{rank}.npz"
-        if not path.is_file():
-            abort(404, description="分片文件缺失")
-        return send_file(path, as_attachment=True,
-                         download_name=f"{pub['id']}_rank_{rank}.npz")
+    @app.post("/simulate/resume")
+    def simulate_resume():
+        which = request.form.get("which", "")
+        if which in ("write", "both"):
+            service.resume_write()
+        if which in ("verify", "both"):
+            service.resume_verify()
+        flash("已放行模拟卡住的写盘/回读，任务继续。", "ok")
+        return redirect("/")
+
+    @app.post("/requisitions/open")
+    def req_open():
+        try:
+            order = service.open_requisition()
+        except RequisitionError as exc:
+            flash(f"开单失败：{exc}", "err")
+            return redirect("/")
+        flash(f"领用单 {order['id']} 已开，针对发布 {order['pub_id']}，"
+              f"共 {order['ranks']} 个 rank。各 rank 凭单号下载并签收。", "ok")
+        return redirect("/")
+
+    @app.post("/requisitions/sign")
+    def req_sign():
+        order_id = request.form.get("order_id", "")
+        try:
+            rank = int(request.form.get("rank", ""))
+        except ValueError:
+            flash("rank 必须是整数。", "err")
+            return redirect("/")
+        try:
+            res = service.sign_rank(order_id, rank)
+        except RequisitionError as exc:
+            flash(f"签收失败：{exc}", "err")
+            return redirect("/")
+        order = res["order"]
+        if res["duplicate"]:
+            flash(f"rank {rank} 已在单 {order_id} 签收过，重报只计一次。", "warn")
+        else:
+            extra = (f"，释放旧片 {res['released_bytes']} B"
+                     if res["released_bytes"] else "")
+            flash(f"rank {rank} 签收成功{extra}。还差 rank："
+                  f"{res['remaining'] if res['remaining'] else '无'}。", "ok")
+        if order["status"] == "signed":
+            flash(f"领用单 {order_id} 全部 rank 已收齐，可以开训。", "ok")
+        return redirect("/")
+
+    @app.post("/requisitions/void")
+    def req_void():
+        order_id = request.form.get("order_id", "")
+        try:
+            res = service.void_order(order_id)
+        except RequisitionError as exc:
+            flash(f"作废失败：{exc}", "err")
+            return redirect("/")
+        flash(f"领用单 {order_id} 已作废，释放保留旧片 {res['released_bytes']} B；"
+              "未签收的原片不再可领取。", "warn")
+        return redirect("/")
+
+    @app.post("/retained/release")
+    def retained_release():
+        pub_id = request.form.get("pub_id", "")
+        try:
+            released = service.release_retained(pub_id)
+        except RequisitionError as exc:
+            flash(f"释放失败：{exc}", "err")
+            return redirect("/")
+        flash(f"保留旧片 {pub_id} 已释放 {released} B（对应未结单一并作废）。", "ok")
+        return redirect("/")
+
+    @app.get("/claim/<order_id>/<int:rank>")
+    def claim(order_id: str, rank: int):
+        try:
+            path, download_name = service.download_path(order_id, rank)
+        except RequisitionError as exc:
+            abort(404, description=str(exc))
+        return send_file(path, as_attachment=True, download_name=download_name)
 
     return app
 

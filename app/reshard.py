@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import io
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,14 @@ class SegmentMismatchError(ReshardError):
 
 class OverCapacityError(ReshardError):
     """新卷容量超限（上一套发布 + 本次暂存都计入）。"""
+
+
+class WaitSpaceTimeoutError(ReshardError):
+    """累计等空间超过上限，重分片放弃。"""
+
+
+class CannotFreeSpaceError(ReshardError):
+    """即使释放全部保留旧片也放不下，无可腾空间。"""
 
 
 class SimulatedWriteError(ReshardError):
@@ -137,11 +146,26 @@ def reshard_arrays(per_rank: list[np.ndarray], n_new: int) -> list[np.ndarray]:
     return [full[off:off + size].copy() for off, size in split_offsets(full.size, n_new)]
 
 
+def serialize_shard(arrays: dict, step: int) -> bytes:
+    """把一个新 rank 分片序列化为 npz 字节（带训练步）。
+
+    先在内存里序列化拿到精确字节数，容量够才落盘，保证写入绝不超额。
+    """
+    buf = io.BytesIO()
+    np.savez(buf, **arrays, step=np.int64(step))
+    return buf.getvalue()
+
+
+def write_shard_bytes(path: Path, payload: bytes) -> int:
+    """把已序列化的 npz 字节写入分片文件，返回文件字节数。"""
+    path = Path(path)
+    path.write_bytes(payload)
+    return path.stat().st_size
+
+
 def write_shard(path: Path, arrays: dict, step: int) -> int:
     """写一个新 rank 分片（带训练步），返回文件字节数。"""
-    path = Path(path)
-    np.savez(path, **arrays, step=np.int64(step))
-    return path.stat().st_size
+    return write_shard_bytes(Path(path), serialize_shard(arrays, step))
 
 
 def verify_shards(shard_paths: list[Path],
